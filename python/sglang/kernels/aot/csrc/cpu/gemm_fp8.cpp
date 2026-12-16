@@ -501,17 +501,14 @@ struct brgemm2<at::BFloat16, at::Float8_e4m3fn, has_bias> {
       bool do_unpack = true) {
     constexpr int BLOCK_N = block_size_n();
 
-    // [BLOCK_K, BLOCK_N] -> [BLOCK_K / 2, BLOCK_N * 2]
-    const int ldb_tmp = block_size_n();
+    // [K, BLOCK_N] -> [K / 2, BLOCK_N * 2]
+    const int ldb_tmp = BLOCK_N;
 
-    // accumulate across K per BLOCK_K
-    for (int k = 0; k < K; k += BLOCK_K) {
-      int kb_size = std::min(BLOCK_K, K - k);
-      unpack_B(Btmp, B + k * ldb, N, kb_size, ldb, ldb_tmp);
-
-      const bool add_C = (k != 0);
-      at::native::cpublas::brgemm(M, N, kb_size, lda, ldb_tmp, BLOCK_N, add_C, A + k, Btmp, Ctmp);
+    if (do_unpack) {
+      unpack_B(Btmp, B, N, K, ldb, ldb_tmp);
     }
+
+    at::native::cpublas::brgemm(M, N, K, lda, ldb_tmp, BLOCK_N, /* add_C */ false, A, Btmp, Ctmp);
 
     // copy from Ctmp to C and mul scale
     for (int m = 0; m < M; ++m) {

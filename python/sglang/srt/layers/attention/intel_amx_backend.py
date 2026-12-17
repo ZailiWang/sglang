@@ -56,7 +56,7 @@ class IntelAMXAttnBackend(AttentionBackend):
 
         # Number of KV splits used by decode_attention_cpu; attn_logits is
         # sized [bs, num_head, num_kv_splits, v_head_dim + 1] to match.
-        self.num_kv_splits = 8
+        self.num_kv_splits = 32
 
         self._attn_logits_buffers: dict[tuple[int, int], torch.Tensor] = {}
 

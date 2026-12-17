@@ -75,16 +75,39 @@ class Ministral3Attention(LlamaAttention):
 
         # Ministral3 / Llama 4 scaling
         if self.llama_4_scaling_beta is not None:
-            scale = _get_llama_4_attn_scale(
-                positions, self.llama_4_scaling_beta, self.max_position_embeddings
-            ).to(q.dtype)
-            # q shape is [batch_size * seq_len, num_heads * head_dim] or [batch_size * seq_len, num_heads, head_dim]
-            # positions is [batch_size * seq_len]
-            # scale is [batch_size * seq_len, 1]
-            # We need to reshape q to apply scale correctly if it's flattened
-            # Assuming q is (total_tokens, num_heads * head_dim)
+            if not torch.compiler.is_compiling():
+                cache = getattr(forward_batch, "_llama_4_attn_scale_cache", None)
+                cache_key = (
+                    id(positions),
+                    self.llama_4_scaling_beta,
+                    self.max_position_embeddings,
+                    q.dtype,
+                )
+                if cache is not None and cache[0] == cache_key:
+                    scale = cache[1]
+                else:
+                    scale = (
+                        _get_llama_4_attn_scale(
+                            positions,
+                            self.llama_4_scaling_beta,
+                            self.max_position_embeddings,
+                        )
+                        .to(q.dtype)
+                        .unsqueeze(1)
+                    )
+                    forward_batch._llama_4_attn_scale_cache = (cache_key, scale)
+            else:
+                scale = (
+                    _get_llama_4_attn_scale(
+                        positions,
+                        self.llama_4_scaling_beta,
+                        self.max_position_embeddings,
+                    )
+                    .to(q.dtype)
+                    .unsqueeze(1)
+                )
             q = q.view(-1, self.num_heads, self.head_dim)
-            q = q * scale.unsqueeze(1)  # Broadcast over heads
+            q = q * scale  # Broadcast over heads
             q = q.view(-1, self.num_heads * self.head_dim)
 
         attn_output = self.attn(q, k, v, forward_batch)

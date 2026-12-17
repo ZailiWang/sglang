@@ -294,8 +294,8 @@ struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, B
 
     const int64_t KB = div_up(K, (int64_t)BLOCK_K);
 
-    // prefetch distance
-    constexpr int PREFETCH_SIZE_K = 64;
+    // prefetch distance (32 * 64B = 2KB ahead for cold DDR5 streaming)
+    constexpr int PREFETCH_SIZE_K = 32;
 
     __m512bh va;
     __m512bh vb[COLS];
@@ -325,9 +325,6 @@ struct tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BLOCK_M, B
 
       if constexpr (col == 0) {
         va = (__m512bh)(_mm512_set1_ps(a_ptr[row * lda2 + k]));
-        if constexpr (PREFETCH_SIZE_K > 0) {
-          _mm_prefetch(a_ptr + row * lda2 + k + PREFETCH_SIZE_K, _MM_HINT_T0);
-        }
       }
       if constexpr (row == 0) {
         if constexpr (col % 2 == 0) {
@@ -769,6 +766,46 @@ void fp8_per_tensor_scaled_mm_kernel_impl(
   const bool use_brgemm = can_use_brgemm<packed_t>(M);
   const int64_t packed_K = get_row_size<packed_t>(K);
 
+  if constexpr (std::is_same_v<scalar_t, at::BFloat16> && std::is_same_v<packed_t, at::Float8_e4m3fn>) {
+    if (!use_brgemm && M >= 1 && M <= 4 && (N % BLOCK_N == 0)) {
+      AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
+        auto launch_decode = [&](auto m_tag) {
+          constexpr int BM = decltype(m_tag)::value;
+          at::parallel_for(0, NB, 0, [&](int64_t nb0, int64_t nb1) {
+            for (int64_t nb = nb0; nb < nb1; ++nb) {
+              int64_t nb_start = nb * BLOCK_N;
+              tinygemm_kernel_nn2<at::BFloat16, at::Float8_e4m3fn, has_bias, BM, BLOCK_N>::apply(
+                  mat1,
+                  mat2 + nb_start * packed_K,
+                  out + nb_start,
+                  has_bias ? bias + nb_start : nullptr,
+                  scale2,
+                  K,
+                  mat1_strideM,
+                  BLOCK_N,
+                  out_strideM);
+            }
+          });
+        };
+        switch (M) {
+          case 1:
+            launch_decode(std::integral_constant<int, 1>{});
+            break;
+          case 2:
+            launch_decode(std::integral_constant<int, 2>{});
+            break;
+          case 3:
+            launch_decode(std::integral_constant<int, 3>{});
+            break;
+          case 4:
+            launch_decode(std::integral_constant<int, 4>{});
+            break;
+        }
+      });
+      return;
+    }
+  }
+
   // parallel on [MB, NB]
   AT_DISPATCH_BOOL(bias != nullptr, has_bias, [&] {
     parallel_2d(MB, NB, [&](int64_t mb0, int64_t mb1, int64_t nb0, int64_t nb1) {
@@ -1025,7 +1062,7 @@ at::Tensor fp8_per_tensor_scaled_mm_cpu(
     bias_ptr = bias.value().data_ptr<float>();
   }
 
-  const float scale_val = scales2.item<float>();
+  const float scale_val = *scales2.data_ptr<float>();
   AT_DISPATCH_REDUCED_FLOATING_TYPES(out_dtype, "fp8_per_tensor_scaled_mm_kernel_impl", [&] {
     fp8_per_tensor_scaled_mm_kernel_impl<scalar_t, at::Float8_e4m3fn>(
         out.data_ptr<scalar_t>(),

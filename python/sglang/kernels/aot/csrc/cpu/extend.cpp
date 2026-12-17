@@ -82,14 +82,36 @@ void extend_attention_kernel_impl(
   // number of blocks along M
   int MB = div_up(max_len_extend, BLOCK_M);
 
-  // parallel on [batches, num_heads, BM]
-  at::parallel_for(0, batches * num_heads * MB, 0, [&](int begin, int end) {
-    int bs{0}, head_id{0}, mb{0};
-    data_index_init(begin, bs, batches, head_id, num_heads, mb, MB);
-
-    int tid = at::get_thread_num();
+  // Dynamic LPT scheduling over [MB (descending), batches, num_heads] for causal load balance
+  const int total_tasks = MB * batches * num_heads;
+  const int bh_stride = batches * num_heads;
+  struct ExtendScratch {
+    void* ptr = nullptr;
+    size_t cap = 0;
+    ~ExtendScratch() {
+      if (ptr) {
+        std::free(ptr);
+      }
+    }
+    char* get(size_t bytes) {
+      size_t aligned = ((bytes + 63) / 64) * 64;
+      if (aligned > cap) {
+        if (ptr) {
+          std::free(ptr);
+        }
+        ptr = std::aligned_alloc(64, aligned);
+        cap = aligned;
+      }
+      return reinterpret_cast<char*>(ptr);
+    }
+  };
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(at::get_num_threads())
+#endif
+  {
+    thread_local ExtendScratch tls_scratch;
     // s_i: [BLOCK_M, BLOCK_N]
-    float* __restrict__ s_i = reinterpret_cast<float*>((char*)(buffer) + tid * buffer_size_per_thread);
+    float* __restrict__ s_i = reinterpret_cast<float*>(tls_scratch.get(buffer_size_per_thread));
 
     // v_prime: [BLOCK_M, head_size_v]
     float* __restrict__ v_prime = s_i + BLOCK_M * BLOCK_N;
@@ -107,7 +129,14 @@ void extend_attention_kernel_impl(
     alignas(64) float s_prime[BLOCK_M];
     alignas(64) float m_prime[BLOCK_M];
 
-    for (int i = begin; i < end; ++i) {
+#if defined(_OPENMP)
+#pragma omp for schedule(dynamic, 1) nowait
+#endif
+    for (int i = 0; i < total_tasks; ++i) {
+      int mb = MB - 1 - (i / bh_stride);
+      int rem = i % bh_stride;
+      int bs = rem / num_heads;
+      int head_id = rem % num_heads;
       // seq_len = prefix + extend
       int head_kv_id = head_id / num_groups;
       int seq_len = seq_lens[bs];
@@ -141,7 +170,6 @@ void extend_attention_kernel_impl(
       int m_size = std::min(BLOCK_M, seq_len_extend - m);
 
       if (m_size <= 0) {
-        data_index_step(bs, batches, head_id, num_heads, mb, MB);
         continue;
       }
 
@@ -360,12 +388,9 @@ void extend_attention_kernel_impl(
         float s = 1 / s_prime[row];
         copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
       }
-
-      // move to the next index
-      data_index_step(bs, batches, head_id, num_heads, mb, MB);
     }
     at::native::cpublas::brgemm_release();
-  });
+  }
 }
 
 }  // anonymous namespace
@@ -379,7 +404,8 @@ inline int resize_buffer(at::Tensor& buffer, int num_threads, int head_size, int
       /* s_delta */ BLOCK_M * BLOCK_N * sizeof(uint16_t) +
       /* Btmp    */ BLOCK_N * std::max(head_size, head_size_v) * sizeof(uint16_t);
 
-  buffer.resize_({num_threads, size_per_thread});
+  (void)buffer;
+  (void)num_threads;
   return size_per_thread;
 }
 

@@ -22,6 +22,7 @@ limitations under the License.
 
 // silu_and_mul
 at::Tensor silu_and_mul_cpu(at::Tensor& input);
+void silu_and_mul_clamp_cpu(const at::Tensor& input, at::Tensor& output, double swiglu_limit);
 
 // gelu_and_mul
 at::Tensor gelu_tanh_and_mul_cpu(const at::Tensor& input);
@@ -341,6 +342,26 @@ at::Tensor chunk_gated_delta_rule_cpu(
     const at::Tensor& initial_state_indices,
     double eps = 1e-6);
 
+at::Tensor chunk_kda_cpu(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& g,
+    const at::Tensor& beta,
+    const std::optional<double>& scale,
+    at::Tensor& initial_state,
+    const at::Tensor& initial_state_indices,
+    const at::Tensor& cu_seqlens,
+    bool use_qk_l2norm_in_kernel,
+    const std::optional<at::Tensor>& A_log,
+    const std::optional<at::Tensor>& dt_bias,
+    const std::optional<double>& lower_bound,
+    bool beta_is_raw,
+    const std::optional<at::Tensor>& track_state,
+    const std::optional<at::Tensor>& track_chunk_idx,
+    double eps = 1e-6,
+    const std::optional<at::Tensor>& out = std::nullopt);
+
 at::Tensor selective_state_update_cpu(
     at::Tensor& state,
     const at::Tensor& x,
@@ -523,7 +544,8 @@ at::Tensor shared_expert_cpu(
     const std::optional<at::Tensor>& w1_scale,
     const std::optional<at::Tensor>& w2_scale,
     const std::optional<std::vector<int64_t>> block_size,
-    bool is_vnni);
+    bool is_vnni,
+    const std::optional<double>& limit);
 
 // weight absorption
 std::tuple<at::Tensor, at::Tensor, at::Tensor> qkv_proj_with_rope(
@@ -803,6 +825,8 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   // activation
   m.def("silu_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("silu_and_mul_cpu", torch::kCPU, &silu_and_mul_cpu);
+  m.def("silu_and_mul_clamp_cpu(Tensor input, Tensor(a!) output, float swiglu_limit) -> ()");
+  m.impl("silu_and_mul_clamp_cpu", torch::kCPU, &silu_and_mul_clamp_cpu);
   m.def("gelu_tanh_and_mul_cpu(Tensor input) -> Tensor");
   m.impl("gelu_tanh_and_mul_cpu", torch::kCPU, &gelu_tanh_and_mul_cpu);
   m.def("gelu_and_mul_cpu(Tensor input) -> Tensor");
@@ -1017,6 +1041,15 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("chunk_gated_delta_rule_cpu", torch::kCPU, &chunk_gated_delta_rule_cpu);
 
   m.def(
+    "chunk_kda_cpu(Tensor query, Tensor key, Tensor value, Tensor g, Tensor beta, "
+    "float? scale, Tensor(a!) initial_state, Tensor initial_state_indices, "
+    "Tensor cu_seqlens, bool use_qk_l2norm_in_kernel=False, "
+    "Tensor? A_log=None, Tensor? dt_bias=None, float? lower_bound=None, "
+    "bool beta_is_raw=False, Tensor(b!)? track_state=None, "
+    "Tensor? track_chunk_idx=None, float eps=1e-6, Tensor(c!)? out=None) -> Tensor");
+  m.impl("chunk_kda_cpu", torch::kCPU, &chunk_kda_cpu);
+
+  m.def(
       "selective_state_update_cpu(Tensor(a!) state, Tensor x, Tensor dt, Tensor A, Tensor B, Tensor C, "
       "Tensor? D, Tensor? z, Tensor? dt_bias, bool dt_softplus, Tensor? state_batch_indices, "
       "int pad_slot_id, bool disable_state_update, Tensor? out) -> Tensor");
@@ -1145,7 +1178,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def(
       "shared_expert_cpu(Tensor hidden_states, Tensor w1, Tensor w2, Tensor? fused_experts_out, float? "
       "routed_scaling_factor, bool inplace, bool use_int8_w8a8, bool use_fp8_w8a16, Tensor? w1_scale, Tensor? "
-      "w2_scale, int[]? block_size, bool is_vnni) -> Tensor");
+      "w2_scale, int[]? block_size, bool is_vnni, float? limit=None) -> Tensor");
   m.impl("shared_expert_cpu", torch::kCPU, &shared_expert_cpu);
 
   // causal conv1d
